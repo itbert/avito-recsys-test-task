@@ -1,0 +1,10 @@
+{
+  "train": [-6,-5,-4],
+  "dev": [-3,-2],
+  "holdout": -1,
+  "control_bucket": 1,
+  "model": "binary",
+  "source": "intenttrain",
+  "mode": "intent",
+  "pool": 100
+}

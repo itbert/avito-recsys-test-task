@@ -3,59 +3,59 @@ from pathlib import Path
 import duckdb
 import numpy as np
 
-HISTORY_BATCH_SIZE = 6_000_000
-
-HISTORY_EVENTS = """
-    SELECT microcat_id, coalesce(region_id, 0) AS region_id, user_id, item_id,
-           location_id, event_time_offset_us AS stamp,
-           CASE event_type WHEN 'view' THEN 1 WHEN 'favorite' THEN 2
-               WHEN 'first_text_message' THEN 3 ELSE error('event') END AS kind
-    FROM read_parquet(?, file_row_number=true)
-    WHERE file_row_number >= ? AND file_row_number < ?
-"""
-CATALOG_EVENTS = """
-    SELECT microcat_id, coalesce(region_id, 0) AS region_id, 0 AS user_id,
-           item_id, location_id, 0 AS stamp, 0 AS kind
-    FROM catalog
-"""
-REQUEST_EVENTS = """
-    SELECT microcat_id, coalesce(region_id, 0) AS region_id, user_id, item_id,
-           location_id, anchor_view_offset_us AS stamp, 3 + idx AS kind
-    FROM (SELECT *, row_number() OVER () AS idx FROM requests) q
-    JOIN catalog ON item_id = anchor_item_id
-"""
-
-
-def write_events(stream, columns):
-    if any(np.ma.is_masked(column) for column in columns.values()):
-        raise ValueError("null field")
-    category, region, user, item, location, stamp, kind = columns.values()
-    rows = np.empty((len(item), 8), dtype="<i4")
-    for index, column in enumerate((category, region, user, item, location, kind)):
-        rows[:, index] = column
-    # Поле времени занимает последние восемь байт записи Event.
-    rows[:, 6:8].view("<i8")[:, 0] = stamp
-    rows.tofile(stream)
-    print("prepared", len(rows), flush=True)
-
 
 def prepare(data: Path, out: Path):
     out.mkdir(parents=True, exist_ok=True)
-    history = str(data / "history.parquet")
-    with duckdb.connect(config={"threads": 5, "memory_limit": "3GB"}) as db:
-        for name in ("catalog", "history", "requests"):
-            db.read_parquet(str(data / f"{name}.parquet")).create_view(name)
-        total = db.execute("SELECT count(*) FROM history").fetchone()[0]
-        with (out / "events.bin").open("wb") as stream:
-            for start in range(0, total, HISTORY_BATCH_SIZE):
-                bounds = [history, start, start + HISTORY_BATCH_SIZE]
-                write_events(stream, db.execute(HISTORY_EVENTS, bounds).fetchnumpy())
-            for query in (CATALOG_EVENTS, REQUEST_EVENTS):
-                write_events(stream, db.execute(query).fetchnumpy())
+    db = duckdb.connect(config={"threads": 5, "memory_limit": "3GB"})
+    for name in ["catalog", "history", "requests"]:
+        db.read_parquet(str(data / (name + ".parquet"))).create_view(name)
+    sql = """
+    SELECT microcat_id,coalesce(region_id,0) as region_id,user_id,item_id,location_id,
+           event_time_offset_us as stamp,
+           CASE event_type WHEN 'view' THEN 1 WHEN 'favorite' THEN 2
+            WHEN 'first_text_message' THEN 3 ELSE error('event') END as kind
+    FROM history UNION ALL
+    SELECT microcat_id,coalesce(region_id,0) as region_id,0,item_id,location_id,0,0 FROM catalog UNION ALL
+    SELECT microcat_id,coalesce(region_id,0) as region_id,user_id,item_id,location_id,anchor_view_offset_us,3+idx
+    FROM (SELECT *,row_number() over () idx FROM requests) q
+    JOIN catalog ON item_id=anchor_item_id
+    """
+    with (out / "events.bin").open("wb") as f:
+        for part in sql.strip().split("UNION ALL"):
+            if "FROM history" in part:
+                total = db.execute("select count(*) from history").fetchone()[0]
+                blocks = (
+                    part.replace(
+                        "FROM history",
+                        "FROM read_parquet(?, file_row_number=true) WHERE file_row_number >= ? AND file_row_number < ?",
+                    )
+                    for _ in range(0, total, 6000000)
+                )
+            else:
+                blocks = [part]
+            for j, block in enumerate(blocks):
+                params = (
+                    [str(data / "history.parquet"), j * 6000000, (j + 1) * 6000000]
+                    if "?" in block
+                    else []
+                )
+                a = db.execute(block, params).fetchnumpy()
+                if any(np.ma.is_masked(v) for v in a.values()):
+                    raise ValueError("null field")
+                rows = np.empty((len(next(iter(a.values()))), 8), dtype="<i4")
+                for i, col in enumerate(a.values()):
+                    if i == 5:
+                        rows[:, 6:8].view("<i8")[:, 0] = col
+                    else:
+                        rows[:, min(i, 5)] = col
+                rows.tofile(f)
+                print("prepared", len(rows), flush=True)
+                del rows, a
+    db.close()
 
 
 def complete_missing(data: Path, rows: list[str | None]) -> None:
-    """Заполнить выдачу для запросов без опорного объявления в снимке."""
+    """Заполнить ответы для запросов без опорного объявления в каталоге."""
     missing = [i for i, row in enumerate(rows) if row is None]
     if not missing:
         return
@@ -80,7 +80,7 @@ def complete_missing(data: Path, rows: list[str | None]) -> None:
         """).fetchone():
             raise ValueError("Engine omitted a request with a known active anchor")
 
-        # Для восстановления нужны однозначные микрокатегория и регион.
+        # У совпавших просмотров должны совпадать микрокатегория и регион.
         db.execute("""
             CREATE TEMP TABLE resolved AS
             SELECT q.idx, q.user_id, q.anchor_item_id,
@@ -107,7 +107,6 @@ def complete_missing(data: Path, rows: list[str | None]) -> None:
         if not recovered:
             return
 
-        # Каждый прошлый контакт может исключить одну позицию из списка.
         db.execute("""
             CREATE TEMP TABLE blocked AS
             SELECT DISTINCT h.user_id,h.item_id

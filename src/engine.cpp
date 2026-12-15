@@ -38,13 +38,12 @@ struct Info {
   int request, user, anchor, category, region, size, activity, age, truth,
       viewed, faved, n, micros, cold, excluded;
 };
-static_assert(sizeof(Candidate) == 344);
-static_assert(sizeof(Info) == 60);
 struct Result {
   Info info;
   vector<Candidate> candidates;
 };
 Time cutoff;
+string mode;
 int pool;
 bool train, serve;
 int bucket = 0;
@@ -56,52 +55,47 @@ unsigned mix(unsigned x) {
   return x ^ (x >> 16);
 }
 
-// Атрибуты на момент среза определяют группу всех событий объявления.
+// Все события объявления относим к его микрокатегории и региону на момент среза.
 void ingest(map<pair<int, int>, Group> &groups, const vector<Event> &rows) {
-  const Event *metadata = nullptr;
-  for (const auto &event : rows) {
-    const bool current_catalog = serve && event.type == 0;
-    const bool historical = !serve && event.type != 0 && event.type <= 3 &&
-                            event.t < cutoff;
-    if (current_catalog || historical) {
-      metadata = &event;
-    }
+  const Event *meta = nullptr;
+  for (auto &e : rows) {
+    if (e.type == 0) {
+      if (serve)
+        meta = &e;
+    } else if (!serve && e.type <= 3 && e.t < cutoff)
+      meta = &e;
   }
-  if (!metadata || metadata->region == 0) {
+  if (!meta || meta->region == 0)
     return;
-  }
-  auto &group = groups[{metadata->category, metadata->region}];
-  const int item_index = group.items.size();
-  group.items.push_back({metadata->item, metadata->loc});
-  for (const auto &event : rows) {
-    Action action{event.t, event.user, item_index, event.type};
-    if (event.type > 3) {
-      if (serve) {
-        group.requests.push_back(action);
-      }
-    } else if (event.type && event.t < cutoff) {
-      group.past.push_back(action);
-    } else if (!serve && event.type == 3 && event.t < cutoff + day) {
-      group.future.push_back(action);
-    }
+  auto &g = groups[{meta->category, meta->region}];
+  int idx = g.items.size();
+  g.items.push_back({meta->item, meta->loc});
+  for (auto &e : rows) {
+    Action a{e.t, e.user, idx, e.type};
+    if (e.type > 3) {
+      if (serve)
+        g.requests.push_back(a);
+    } else if (e.type && e.t < cutoff)
+      g.past.push_back(a);
+    else if (!serve && e.type == 3 && e.t < cutoff + day)
+      g.future.push_back(a);
   }
 }
-auto load(const string &file) {
+auto load(string file) {
   map<pair<int, int>, Group> groups;
   ifstream in(file, ios::binary);
   if (!in)
     throw runtime_error("missing sorted data");
-  vector<Event> block(1 << 17), rows;
+  vector<Event> buf(1 << 17), rows;
   while (in) {
-    in.read(reinterpret_cast<char *>(block.data()), block.size() * sizeof(Event));
-    const size_t count = in.gcount() / sizeof(Event);
-    for (size_t i = 0; i < count; ++i) {
-      const auto &event = block[i];
-      if (!rows.empty() && rows.back().item != event.item) {
+    in.read((char *)buf.data(), buf.size() * sizeof(Event));
+    for (size_t i = 0; i < in.gcount() / sizeof(Event); ++i) {
+      auto &e = buf[i];
+      if (!rows.empty() && rows.back().item != e.item) {
         ingest(groups, rows);
         rows.clear();
       }
-      rows.push_back(event);
+      rows.push_back(e);
     }
   }
   if (!rows.empty())
@@ -109,7 +103,7 @@ auto load(const string &file) {
   return groups;
 }
 float hours(Time delta) { return double(delta) / hour; }
-void summarize_history(Group &g) {
+void build(Group &g) {
   auto &h = g.past;
   sort(h.begin(), h.end(), [](auto &a, auto &b) {
     return tie(a.user, a.t, a.item, a.type) < tie(b.user, b.t, b.item, b.type);
@@ -118,32 +112,35 @@ void summarize_history(Group &g) {
     auto &a = h[j];
     auto &i = g.items[a.item];
     float age = hours(cutoff - a.t);
-    const bool seen = !i.postings.empty() && h[i.postings.back()].user == a.user;
-    const float previous_age = seen ? hours(cutoff - h[i.postings.back()].t) : 999;
-    if (age <= 24 && previous_age > 24) {
-      i.visitors24++;
+    {
+      bool seen = !i.postings.empty() && h[i.postings.back()].user == a.user;
+      float prev = seen ? hours(cutoff - h[i.postings.back()].t) : 999;
+      if (age <= 24 && prev > 24)
+        i.visitors24++;
+      if (a.type == 1) {
+        i.v1 += age <= 1;
+        i.v3 += age <= 3;
+        i.v72 += age <= 72;
+        i.repeat += seen;
+      } else if (a.type == 2) {
+        i.lastfav = min(i.lastfav, age);
+        i.f6 += age <= 6;
+      } else {
+        i.lastmsg = min(i.lastmsg, age);
+        i.m72 += age <= 72;
+        i.delayed += seen && prev - age > .5f;
+        i.instant += seen && prev - age <= .5f;
+      }
+      if (age < i.last)
+        i.previous = i.last;
+      else
+        i.previous = min(i.previous, age);
     }
-    if (a.type == 1) {
-      i.v1 += age <= 1;
-      i.v3 += age <= 3;
-      i.v72 += age <= 72;
-      i.repeat += seen;
-    } else if (a.type == 2) {
-      i.lastfav = min(i.lastfav, age);
-      i.f6 += age <= 6;
-    } else {
-      i.lastmsg = min(i.lastmsg, age);
-      i.m72 += age <= 72;
-      i.delayed += seen && previous_age - age > .5f;
-      i.instant += seen && previous_age - age <= .5f;
-    }
-    i.previous = age < i.last ? i.last : min(i.previous, age);
-    if (seen) {
-      i.postings.back() = j;
-    } else {
+    if (i.postings.empty() || h[i.postings.back()].user != a.user) {
       i.postings.push_back(j);
       i.users++;
-    }
+    } else
+      i.postings.back() = j;
     i.views += a.type == 1;
     i.favs += a.type == 2;
     i.msg += a.type == 3;
@@ -173,34 +170,36 @@ void graph(const Group &g, int seed, int user, float weight,
     auto &a = h[p];
     if (a.user == user)
       continue;
-    // Вес соседа растёт с числом общих объявлений в истории.
+    // Чем больше общих объявлений в истории, тем выше вес посетителя.
     int overlap = 0, events = 0;
-    const int first = max(0, p - 25);
-    const int last = min(static_cast<int>(h.size()) - 1, p + 25);
-    for (int j = first; j <= last; ++j) {
-      const auto &b = h[j];
-      if (b.user != a.user || abs(b.t - a.t) > 2 * day)
-        continue;
-      ++events;
-      auto it = signals.find(b.item);
-      if (it != signals.end() && it->second.kind)
-        ++overlap;
+    {
+      for (int j = max(0, p - 25); j <= min((int)h.size() - 1, p + 25); j++) {
+        auto &b = h[j];
+        if (b.user != a.user || abs(b.t - a.t) > 2 * day)
+          continue;
+        ++events;
+        auto it = signals.find(b.item);
+        if (it != signals.end() && it->second.kind)
+          ++overlap;
+      }
     }
     float neighbor = weight * (1 + log1pf(overlap)) / sqrtf(events + 2);
-    for (int j = first; j <= last; ++j) {
+    for (int j = max(0, p - 25); j <= min((int)h.size() - 1, p + 25); j++) {
       auto &b = h[j];
       if (b.user != a.user || b.item == seed || abs(b.t - a.t) > 2 * day)
         continue;
       auto &s = signals[b.item];
       float proximity = 1 / (1 + hours(abs(b.t - a.t)) * 4);
       if (s.visitor != p) {
-        if (s.lastSeed != seed) {
-          s.support++;
-          s.lastSeed = seed;
+        {
+          if (s.lastSeed != seed) {
+            s.support++;
+            s.lastSeed = seed;
+          }
+          s.edges += neighbor;
+          s.recent += neighbor * expf(-hours(cutoff - b.t) / 36);
+          s.common = max(s.common, float(overlap));
         }
-        s.edges += neighbor;
-        s.recent += neighbor * expf(-hours(cutoff - b.t) / 36);
-        s.common = max(s.common, float(overlap));
         s.visitor = p;
         s.multi += weight;
         if (weight == 1) {
@@ -208,10 +207,12 @@ void graph(const Group &g, int seed, int user, float weight,
           s.weighted += expf(-hours(cutoff - a.t) / 120);
         }
       }
-      s.transitions += neighbor * (b.type == 3) * (1 + (b.t > a.t));
-      s.favEdges += neighbor * (b.type == 2);
-      s.close += neighbor / (1 + abs(j - p));
-      s.deep += neighbor * (a.type > 1);
+      {
+        s.transitions += neighbor * (b.type == 3) * (1 + (b.t > a.t));
+        s.favEdges += neighbor * (b.type == 2);
+        s.close += neighbor / (1 + abs(j - p));
+        s.deep += neighbor * (a.type > 1);
+      }
       if (weight == 1) {
         s.near += proximity;
         s.forward += (b.t > a.t && b.type == 3);
@@ -220,18 +221,31 @@ void graph(const Group &g, int seed, int user, float weight,
     }
   }
 }
-
-void add_popularity(const vector<int> &items, const unordered_set<int> &excluded,
-                    unordered_map<int, Signal> &signals, float Signal::*position) {
-  int rank = 0;
-  for (int item : items) {
-    if (excluded.count(item)) {
+// Повторяем поиск по нескольким соседям с недавними событиями.
+void expand_neighbors(const Group &g, const Item &anchor, int user,
+                      const unordered_set<int> &banned,
+                      unordered_map<int, float> &local_recent,
+                      unordered_map<int, Signal> &signals) {
+  vector<pair<float, int>> pivots;
+  for (const auto &[index, signal] : signals) {
+    const auto &item = g.items[index];
+    if (signal.kind || item.users < 3 || item.last > 24 || banned.count(index))
       continue;
-    }
-    signals[item].*position = ++rank;
-    if (rank == pool) {
-      break;
-    }
+
+    float activity = (1 + log1pf(item.visitors24)) * expf(-item.last / 16);
+    float affinity =
+        1 + (item.loc == anchor.loc) + log1pf(local_recent[item.loc]);
+    float link = signal.edges + 3 * signal.recent + 2 * signal.close +
+                 signal.transitions + signal.favEdges;
+    float confidence =
+        link * affinity * activity * sqrtf(signal.support) / (12 + item.users);
+    pivots.emplace_back(-confidence, index);
+  }
+  int count = min(4, int(pivots.size()));
+  partial_sort(pivots.begin(), pivots.begin() + count, pivots.end());
+  for (int position = 0; position < count; ++position) {
+    float weight = .2f / (1 + .3f * position);
+    graph(g, pivots[position].second, user, weight, signals);
   }
 }
 
@@ -240,7 +254,7 @@ vector<Result> solve(Group &g, int cat, int region,
   vector<Result> results;
   if (serve && g.requests.empty())
     return results;
-  summarize_history(g);
+  build(g);
   auto &h = g.past;
   auto &items = g.items;
   unordered_map<int, vector<int>> labels;
@@ -261,7 +275,7 @@ vector<Result> solve(Group &g, int cat, int region,
       int start = j, user = h[j].user;
       while (j < (int)h.size() && h[j].user == user)
         j++;
-      // При оценке выборка покупателей определяется хешем, независимо от целей.
+      // Для оценки выбираем покупателей по хешу, независимо от целей.
       if (train ? !labels.count(user) : int(mix(user) % 10) != bucket)
         continue;
       for (int k = j - 1; k >= start && h[k].t >= cutoff - 6 * hour; k--)
@@ -290,23 +304,25 @@ vector<Result> solve(Group &g, int cat, int region,
       s.first = max(s.first, hours(cutoff - a.t));
       s.last = hours(cutoff - a.t);
       s.kind = a.type;
-      if (a.type == 2) {
-        s.favAge = s.last;
-        allFav++;
-      }
-      if (a.type == 3)
-        lastContact = s.last;
-      if (s.last <= 24) {
-        recentActions++;
-        recentMessages += a.type == 3;
-        localRecent[items[a.item].loc]++;
-        s.views24 += a.type == 1;
-      }
-      if (a.type == 1 && end != h.end() && end->user == q.user) {
-        float seconds = (end->t - a.t) / 1e6;
-        if (seconds <= 900) {
-          s.dwell = max(s.dwell, seconds);
-          s.total += seconds;
+      {
+        if (a.type == 2) {
+          s.favAge = s.last;
+          allFav++;
+        }
+        if (a.type == 3)
+          lastContact = s.last;
+        if (s.last <= 24) {
+          recentActions++;
+          recentMessages += a.type == 3;
+          localRecent[items[a.item].loc]++;
+          s.views24 += a.type == 1;
+        }
+        if (a.type == 1 && end != h.end() && end->user == q.user) {
+          float seconds = (end->t - a.t) / 1e6;
+          if (seconds <= 900) {
+            s.dwell = max(s.dwell, seconds);
+            s.total += seconds;
+          }
         }
       }
       affinity[items[a.item].loc]++;
@@ -323,11 +339,26 @@ vector<Result> solve(Group &g, int cat, int region,
         seeds.push_back(it->item);
     }
     auto &anchor = items[q.item];
-    for (size_t i = 0; i < seeds.size(); ++i) {
-      graph(g, seeds[i], q.user, 1.f / (1 + i), signals);
+    {
+      for (int i = 0; i < (int)seeds.size(); i++)
+        graph(g, seeds[i], q.user, 1.f / (1 + i), signals);
     }
-    add_popularity(popular, banned, signals, &Signal::poprank);
-    add_popularity(local[anchor.loc], banned, signals, &Signal::localrank);
+    if ((mode == "twohop" || mode == "twohoptrain") && anchor.msg > 0)
+      expand_neighbors(g, anchor, q.user, banned, localRecent, signals);
+    int rank = 0;
+    for (int i : popular)
+      if (!banned.count(i)) {
+        signals[i].poprank = ++rank;
+        if (rank == pool)
+          break;
+      }
+    rank = 0;
+    for (int i : local[anchor.loc])
+      if (!banned.count(i)) {
+        signals[i].localrank = ++rank;
+        if (rank == pool)
+          break;
+      }
     vector<int> candidates;
     for (auto &[i, s] : signals) {
       if (banned.count(i))
@@ -339,14 +370,17 @@ vector<Result> solve(Group &g, int cat, int region,
           s.kind ? (8 + 4 * s.favs + log1pf(s.views)) / (1 + .08f * s.last) : 0;
       float pop = s.poprank ? 1 / (5 + s.poprank) : 0;
       float loc = s.localrank ? 1 / (5 + s.localrank) : 0;
-      float demand = log1pf(item.v24 + 3 * item.f24 + 6 * item.m24);
-      float active = (.15f + demand) * expf(-item.last / 48);
-      float geo = 1 + log1pf(localRecent[item.loc]) + (item.loc == anchor.loc);
-      float matching = (s.edges + 2 * s.recent + 2 * s.transitions +
-                        s.favEdges + 2 * s.close) /
-                       sqrtf(4 + item.users);
-      s.score = personal * 5 + active * geo * (matching + .35f * s.similar) +
-                2 * pop + 3 * loc;
+      {
+        float demand = log1pf(item.v24 + 3 * item.f24 + 6 * item.m24);
+        float active = (.15f + demand) * expf(-item.last / 48);
+        float geo =
+            1 + log1pf(localRecent[item.loc]) + (item.loc == anchor.loc);
+        float matching = (s.edges + 2 * s.recent + 2 * s.transitions +
+                          s.favEdges + 2 * s.close) /
+                         sqrtf(4 + item.users);
+        s.score = personal * 5 + active * geo * (matching + .35f * s.similar) +
+                  2 * pop + 3 * loc;
+      }
       candidates.push_back(i);
     }
     auto better = [&](int a, int b) {
@@ -474,7 +508,7 @@ vector<Result> solve(Group &g, int cat, int region,
     }
     info.micros =
         chrono::duration_cast<chrono::microseconds>(Clock::now() - t0).count();
-    // Размечаем цели после отбора, включая те, что не вошли в пул.
+    // После отбора добавляем цели, в том числе оставшиеся за пределами пула.
     unordered_set<int> truth;
     if (!serve)
       for (int i : labels[q.user])
@@ -486,11 +520,8 @@ vector<Result> solve(Group &g, int cat, int region,
           }
         }
     int hits = 0;
-    for (int k = 0; k < n; ++k) {
-      auto &candidate = result.candidates[k];
-      candidate.label = truth.count(candidates[k]);
-      hits += candidate.label;
-    }
+    for (int k = 0; k < n; k++)
+      hits += (result.candidates[k].label = truth.count(candidates[k]));
     if (!train || hits)
       results.push_back(std::move(result));
     if (serve && results.size() >= 512) {
@@ -501,11 +532,16 @@ vector<Result> solve(Group &g, int cat, int region,
   return results;
 }
 int main(int argc, char **argv) {
+  if (argc != 6 && argc != 7) {
+    cerr << "Usage: engine INPUT OUTPUT_PREFIX DAY MODE POOL [BUCKET]\n";
+    return 1;
+  }
   cutoff = day * stoi(argv[3]);
+  mode = argv[4];
   pool = stoi(argv[5]);
   bucket = argc > 6 ? stoi(argv[6]) : 0;
   serve = cutoff == 0;
-  train = string(argv[4]) == "intenttrain";
+  train = mode == "intenttrain" || mode == "twohoptrain";
   auto start = Clock::now();
   auto groups = load(argv[1]);
   cerr << "load " << chrono::duration<double>(Clock::now() - start).count()
@@ -523,10 +559,10 @@ int main(int argc, char **argv) {
   mutex output_lock;
   auto write_batch = [&](const vector<Result> &batch) {
     lock_guard<mutex> lock(output_lock);
-    for (const auto &result : batch) {
-      queries.write(reinterpret_cast<const char *>(&result.info), sizeof(Info));
-      pairs.write(reinterpret_cast<const char *>(result.candidates.data()),
-                  sizeof(Candidate) * result.candidates.size());
+    for (auto &r : batch) {
+      queries.write((const char *)&r.info, sizeof(Info));
+      pairs.write((const char *)r.candidates.data(),
+                  sizeof(Candidate) * r.candidates.size());
     }
   };
   vector<vector<Result>> output(order.size());
@@ -534,7 +570,7 @@ int main(int argc, char **argv) {
     auto &[key, g] = *order[j];
     auto batch = solve(g, key.first, key.second, write_batch);
     g = Group{};
-    // Для обучения сохраняем порядок групп, в выдаче порядок вернём по индексу.
+    // Для обучения сохраняем порядок групп. Для CSV порядок вернём по индексу запроса.
     if (serve)
       write_batch(batch);
     else

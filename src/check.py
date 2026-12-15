@@ -1,4 +1,4 @@
-"""Проверка каждой строки ответа по исходным файлам Parquet."""
+"""Проверка всего CSV по исходным файлам Parquet."""
 
 import argparse
 import csv
@@ -10,20 +10,20 @@ from pathlib import Path
 
 import duckdb
 
-ITEM_ID = re.compile(r"0|-?[1-9][0-9]*")
-
 
 def parse(path: Path, requests: list[str]) -> list[list[int]]:
     answers = []
     with path.open(encoding="utf-8", newline="") as stream:
         if stream.readline().rstrip("\r\n") != "request_id,item_ids":
             raise ValueError("Expected request_id,item_ids")
-        records = csv.reader(stream, strict=True)
-        for line, (request, row) in enumerate(zip_longest(requests, records), 2):
+        rows = csv.reader(stream, strict=True)
+        for line, (request, row) in enumerate(zip_longest(requests, rows), 2):
             if not row or len(row) != 2 or row[0] != request:
                 raise ValueError(f"Line {line}: unexpected or missing request")
             tokens = row[1].split(" ") if row[1] else []
-            if len(tokens) > 10 or any(not ITEM_ID.fullmatch(token) for token in tokens):
+            if len(tokens) > 10 or any(
+                not re.fullmatch(r"0|-?[1-9][0-9]*", x) for x in tokens
+            ):
                 raise ValueError(f"Line {line}: invalid item_ids")
             items = list(map(int, tokens))
             if len(items) != len(set(items)):
@@ -34,11 +34,15 @@ def parse(path: Path, requests: list[str]) -> list[list[int]]:
 
 def check(data_dir: Path, output: Path) -> dict:
     start = time.perf_counter()
-    memory_limit = "2300MB" if output.stat().st_size > 5_000_000 else "610MB"
-    with duckdb.connect(config={"threads": 2, "memory_limit": memory_limit}) as db:
+    with duckdb.connect(
+        config={
+            "threads": 2,
+            "memory_limit": "2300MB" if output.stat().st_size > 5000000 else "610MB",
+        }
+    ) as db:
         for name in ("requests", "catalog", "history"):
             db.read_parquet(str(data_dir / f"{name}.parquet")).create_view(name)
-        ids = [key for (key,) in db.execute("SELECT request_id FROM requests").fetchall()]
+        ids = [r[0] for r in db.execute("SELECT request_id FROM requests").fetchall()]
         if len(set(ids)) != len(ids):
             raise ValueError("Ambiguous request IDs")
         answers = parse(output, ids)
@@ -56,7 +60,6 @@ def check(data_dir: Path, output: Path) -> dict:
         """)
         if db.execute("SELECT count(*) FROM anchors").fetchone()[0] != len(ids):
             raise ValueError("Duplicate catalog anchor")
-        # Если объявления нет в снимке, ищем просмотр в точный момент запроса.
         if db.execute("SELECT count(*) FROM anchors WHERE NOT active").fetchone()[0]:
             db.execute("""
                 UPDATE anchors SET microcat_id=m, region_id=r FROM (
@@ -90,7 +93,6 @@ def check(data_dir: Path, output: Path) -> dict:
             raise ValueError(f"Ineligible items or ambiguous metadata: {bad}")
         short = sum(len(items) < 10 for items in answers)
         if short:
-            # Для короткой выдачи считаем доступные объявления по всему каталогу.
             bad = db.execute("""
                 WITH brief AS (
                     SELECT a.*, len(items) n FROM anchors a JOIN response USING(request_id)

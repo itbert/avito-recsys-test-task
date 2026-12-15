@@ -1,7 +1,8 @@
-"""Ранжирование расширенной выборки небольшими пакетами."""
+"""Расчёт расширенного ответа частями."""
 
 import argparse
 import json
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -15,40 +16,41 @@ from .pipeline import (
     release_model,
     request_ids,
     save_answers,
-    sort_events,
 )
-
-REQUESTS_PER_BATCH = 10_000
 
 
 def extra(data: Path, output: Path, w: Path):
     cfg = json.loads(Path("configs/final.json").read_text())
-    for name in ("catalog", "history", "requests"):
+    for name in ["catalog", "history", "requests"]:
         source = "requests_extra" if name == "requests" else name
-        target = (data / f"{source}.parquet").resolve()
-        (w / f"{name}.parquet").symlink_to(target)
+        (w / f"{name}.parquet").symlink_to((data / f"{source}.parquet").resolve())
     compile_code(w)
     prepare(w, w)
-    sort_events(w)
+    subprocess.run([w / "sort", w / "events.bin", w / "sorted"], check=True)
+    (w / "events.bin").unlink()
+    rank_candidates(w, output, build(w, 0, cfg["mode"], cfg["pool"]), cfg)
+
+
+def rank_candidates(data: Path, output: Path, prefix: Path, cfg: dict):
     model = release_model(cfg)
-    queries, pairs = read(build(w, 0, cfg["mode"], cfg["pool"]))
-    keys = request_ids(w)
+    q, p = read(prefix)
+    keys = request_ids(data)
     rows = [None] * len(keys)
     start = 0
-    for first in range(0, len(queries), REQUESTS_PER_BATCH):
-        batch = queries[first : first + REQUESTS_PER_BATCH]
+    for first in range(0, len(q), 10000):
+        batch = q[first : first + 10000]
         stop = start + int(batch.n.sum())
-        batch_pairs = pairs[start:stop]
-        scores = model.predict(batch_pairs["x"]) if len(batch_pairs) else np.empty(0)
+        pairs = p[start:stop]
+        scores = model.predict(pairs["x"]) if len(pairs) else np.empty(0)
         offset = 0
-        for request, count in zip(batch.request, batch.n):
-            section = slice(offset, offset + count)
-            items = batch_pairs["item"][section]
-            ranked = np.lexsort((items, -scores[section]))[:10]
-            rows[request] = " ".join(map(str, items[ranked]))
-            offset += count
+        for request, n in zip(batch.request, batch.n):
+            section = slice(offset, offset + n)
+            ids = pairs["item"][section]
+            idx = np.lexsort((ids, -scores[section]))[:10]
+            rows[request] = " ".join(map(str, ids[idx]))
+            offset += n
         start = stop
-    save_answers(w, output, keys, rows)
+    save_answers(data, output, keys, rows)
 
 
 if __name__ == "__main__":

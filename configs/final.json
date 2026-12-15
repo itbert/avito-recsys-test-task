@@ -1,10 +1,23 @@
 {
-  "train": [-6,-5,-4],
-  "dev": [-3,-2],
+  "train": [
+    -10,
+    -9,
+    -8,
+    -7,
+    -6,
+    -5,
+    -4
+  ],
+  "dev": [
+    -3,
+    -2
+  ],
   "holdout": -1,
-  "control_bucket": 1,
-  "model": "binary",
-  "source": "intenttrain",
-  "mode": "intent",
-  "pool": 100
+  "control_bucket": 5,
+  "model": "matched_420",
+  "source": "twohoptrain",
+  "mode": "twohop",
+  "pool": 200,
+  "training_pool": 200,
+  "model_weight": 0.7
 }

@@ -14,24 +14,17 @@ from catboost import CatBoost
 from .check import check
 from .evaluate import INTENT, NAMES, metrics, order, read
 from .prepare import complete_missing, prepare
-from .rank import Ranker, fit
+from .rank import Ensemble, Ranker, fit
 
 
-def compile_code(w: Path) -> None:
+def compile_code(w):
     flags = ["-std=c++17", "-O3"]
     if sys.platform == "darwin":
         sdk = Path("/Library/Developer/CommandLineTools/SDKs/MacOSX15.2.sdk")
         if sdk.exists():
             flags += ["-isysroot", str(sdk), "-mmacosx-version-min=15.0"]
-    for name in ("sort", "engine"):
-        command = ["c++", *flags, f"src/{name}.cpp", "-o", w / name]
-        subprocess.run(command, check=True)
-
-
-def sort_events(work_dir: Path) -> None:
-    events = work_dir / "events.bin"
-    subprocess.run([work_dir / "sort", events, work_dir / "sorted"], check=True)
-    events.unlink()
+    for name in ["sort", "engine"]:
+        subprocess.run(["c++", *flags, f"src/{name}.cpp", "-o", w / name], check=True)
 
 
 def build(w, day, mode, k=100, bucket=0):
@@ -45,10 +38,13 @@ def build(w, day, mode, k=100, bucket=0):
 
 def train(w, days, variant, source):
     queries, pairs = zip(*(read(w / f"{source}{day}") for day in days))
-    features = np.concatenate([batch["x"] for batch in pairs])
-    labels = np.concatenate([batch["y"] for batch in pairs])
-    query_sizes = np.concatenate([batch.n for batch in queries])
-    return fit(features, labels, query_sizes, NAMES + INTENT, variant)
+    return fit(
+        np.concatenate([p["x"] for p in pairs]),
+        np.concatenate([p["y"] for p in pairs]),
+        np.concatenate([q.n for q in queries]),
+        NAMES + INTENT,
+        variant,
+    )
 
 
 def request_ids(data: Path):
@@ -60,11 +56,10 @@ def request_ids(data: Path):
 
 def save_answers(data: Path, output: Path, ids, rows: list[str | None]) -> None:
     complete_missing(data, rows)
-    # Временный файл рядом с итоговым CSV можно заменить атомарно.
     with tempfile.TemporaryDirectory(dir=output.parent) as staging:
         tmp = Path(staging) / output.name
-        with tmp.open("w", encoding="utf8", newline="") as stream:
-            writer = csv.writer(stream, lineterminator="\n")
+        with tmp.open("w", encoding="utf8", newline="") as f:
+            writer = csv.writer(f, lineterminator="\n")
             writer.writerow(["request_id", "item_ids"])
             writer.writerows((key[0], row) for key, row in zip(ids, rows, strict=True))
         print(check(data, tmp), flush=True)
@@ -73,67 +68,73 @@ def save_answers(data: Path, output: Path, ids, rows: list[str | None]) -> None:
 
 def write(data, output, q, p, scores):
     ids = request_ids(data)
-    ranked = order(q, p, scores)
+    idx = order(q, p, scores)
     rows = [None] * len(ids)
     offset = 0
-    for request, count in zip(q.request, q.n):
-        top = ranked[offset : offset + min(10, count)]
-        items = p["item"][top]
+    for request, n in zip(q.request, q.n):
+        items = p["item"][idx[offset : offset + min(10, n)]]
         rows[request] = " ".join(map(str, items))
-        offset += count
+        offset += n
     save_answers(data, output, ids, rows)
 
 
-def release_model(cfg):
-    model = CatBoost()
-    model.load_model("configs/ranker.cbm")
+def load_ranker(path):
+    model = CatBoost().load_model(str(path))
     if model.feature_names_ != NAMES + INTENT:
-        raise ValueError("Unexpected model schema")
+        raise ValueError(f"Unexpected model schema in {path}")
     return Ranker(model)
 
 
+def ensemble(cfg, primary):
+    baseline = load_ranker("configs/base_ranker.cbm")
+    return Ensemble(primary, baseline, cfg["model_weight"])
+
+
+def release_model(cfg):
+    return ensemble(cfg, load_ranker("configs/ranker.cbm"))
+
+
 def infer(w, data, output, cfg, pretrained=False):
+
     start = time.perf_counter()
     model = (
         release_model(cfg)
         if pretrained
-        else train(w, cfg["train"], cfg["model"], cfg["source"])
+        else ensemble(cfg, train(w, cfg["train"], cfg["model"], cfg["source"]))
     )
     print(
         "model seconds and bytes", time.perf_counter() - start, model.size(), flush=True
     )
     prefix = build(w, 0, cfg["mode"], cfg["pool"])
-    queries, pairs = read(prefix)
-    if not len(pairs):
-        write(data, output, queries, pairs, None)
+    q, p = read(prefix)
+    if not len(p):
+        write(data, output, q, p, None)
         return
 
     print(
         "index+features bytes",
-        pairs.nbytes + queries.nbytes,
+        p.nbytes + q.nbytes,
         "retrieval_us",
-        np.percentile(queries.micros, [50, 95, 99]),
+        np.percentile(q.micros, [50, 95, 99]),
         flush=True,
     )
     start = time.perf_counter()
-    features = pairs["x"]
-    scores = model.predict(features)
+    scores = model.predict(p["x"])
     print("rank seconds", time.perf_counter() - start, flush=True)
     np.testing.assert_allclose(
-        scores[:100], model.predict(features[:100]), atol=1e-12, rtol=0
+        scores[:100], model.predict(p["x"][:100]), atol=1e-12, rtol=0
     )
     fallback = 0
-    offset = 0
-    personal = NAMES.index("p_kind")
-    graph = NAMES.index("g_multi")
-    for count in queries.n:
-        group = features[offset : offset + count]
+    start = 0
+    for n in q.n:
+        x = p["x"][start : start + n]
         fallback += int(
-            not np.any(group[:, personal]) and not np.any(group[:, graph])
+            not np.any(x[:, NAMES.index("p_kind")])
+            and not np.any(x[:, NAMES.index("g_multi")])
         )
-        offset += count
+        start += n
     print("popularity only", fallback, flush=True)
-    write(data, output, queries, pairs, scores)
+    write(data, output, q, p, scores)
 
 
 def main():
@@ -152,20 +153,20 @@ def main():
         compile_code(w)
         prepare(args.data_dir, w)
         print("prepare seconds", time.perf_counter() - start, flush=True)
-        sort_events(w)
+        subprocess.run([w / "sort", w / "events.bin", w / "sorted"], check=True)
+        (w / "events.bin").unlink()
         print("sorted seconds cumulative", time.perf_counter() - start, flush=True)
         if not args.pretrained:
-            for day in cfg["train"]:
-                build(w, day, cfg["source"])
+            for d in cfg["train"]:
+                build(w, d, cfg["source"], cfg["training_pool"])
         if args.action == "infer":
             infer(w, args.data_dir, args.output, cfg, args.pretrained)
         else:
-            model = train(w, cfg["train"], cfg["model"], cfg["source"])
+            model = ensemble(cfg, train(w, cfg["train"], cfg["model"], cfg["source"]))
             for day in cfg["dev"] + [cfg["holdout"]]:
                 bucket = cfg["control_bucket"] if day == cfg["holdout"] else 0
-                prefix = build(w, day, cfg["mode"], cfg["pool"], bucket)
-                queries, pairs = read(prefix)
-                result, _ = metrics(queries, pairs, model.predict(pairs["x"]))
+                q, p = read(build(w, day, cfg["mode"], cfg["pool"], bucket))
+                result, _ = metrics(q, p, model.predict(p["x"]))
                 print(day, json.dumps(result), flush=True)
     print("total seconds", time.perf_counter() - start, flush=True)
 
